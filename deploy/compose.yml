@@ -1,0 +1,50 @@
+# Runs on the Oracle server. Host networking lets containers use the server's own
+# PostgreSQL and the other local apps without opening anything to the network.
+name: edge
+
+services:
+  photo-collage:
+    image: ghcr.io/bavi2005/photo-collage:latest
+    container_name: photo-collage
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    environment:
+      HOST: 127.0.0.1
+      PORT: "3700"
+    volumes:
+      - photos:/data
+    mem_limit: 420m
+    logging: &logs
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+
+  gateway:
+    image: caddy:2-alpine
+    container_name: gateway
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - caddy:/data
+    mem_limit: 96m
+    logging: *logs
+
+  portainer:
+    image: portainer/portainer-ce:lts
+    container_name: portainer
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9443:9443" # private: reached through Tailscale only
+    security_opt:
+      - label=disable
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer:/data
+    mem_limit: 160m
+    logging: *logs
+
+volumes:
+  photos:
+  caddy:
+  portainer:
