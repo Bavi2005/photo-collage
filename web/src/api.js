@@ -72,9 +72,9 @@ export async function upload(code, file, name, onProgress) {
         x.send(body);
       });
     } catch (e) {
-      if (!e.retry || attempt >= 3) throw e;
+      if (!e.retry || attempt >= 6) throw e;
       onProgress(0);
-      await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt + Math.random() * 1000));
+      await new Promise((r) => setTimeout(r, Math.min(15000, 1500 * 2 ** attempt) + Math.random() * 1000));
     }
   }
 }

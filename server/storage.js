@@ -41,7 +41,7 @@ export const fileOf = (p, size) =>
 let active = 0;
 /** Stream an upload to disk, validate it by decoding, and write the resized copies. */
 export async function receive(stream, eventId, maxBytes) {
-  if (active >= 24) throw new UserError(503, 'Lots of photos arriving at once. Retrying shortly.');
+  if (active >= 80) throw new UserError(503, 'Lots of photos arriving at once. Retrying shortly.');
   active++;
   const key = crypto.randomUUID();
   const tmp = path.join(TMP, key);
@@ -68,14 +68,16 @@ export async function receive(stream, eventId, maxBytes) {
         width: turned ? m.height : m.width, height: turned ? m.width : m.height,
       };
       await fsp.mkdir(dirOf(eventId), { recursive: true });
+      let from = tmp; // the thumbnail is made from the 1600px copy, so the original is decoded once
       for (const [size, px, quality] of [['view', 1600, 80], ['thumb', 480, 72]]) {
         const f = fileOf(photo, size);
         made.push(f);
         // Re-encoding drops EXIF, so guests never see each other's GPS location.
-        const r = await sharp(tmp, { limitInputPixels: 120e6 }).rotate()
-          .resize(px, px, { fit: 'inside', withoutEnlargement: true }).webp({ quality }).toFile(f)
+        const r = await sharp(from, { limitInputPixels: 120e6 }).rotate()
+          .resize(px, px, { fit: 'inside', withoutEnlargement: true }).webp({ quality, effort: 2 }).toFile(f)
           .catch(() => { throw new UserError(415, 'That photo looks damaged and can’t be read.'); });
         bytes += r.size;
+        from = f;
       }
       return photo;
     });

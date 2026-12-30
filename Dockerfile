@@ -6,6 +6,7 @@ COPY web/ .
 RUN npm run build
 
 FROM node:22-slim
+LABEL org.opencontainers.image.source=https://github.com/Bavi2005/photo-collage
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data MALLOC_ARENA_MAX=2 NODE_OPTIONS=--max-old-space-size=192
 COPY package.json package-lock.json ./
