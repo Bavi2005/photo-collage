@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router';
 import { MotionConfig } from 'motion/react';
 import { api } from './api.js';
-import { Sky, Toasts } from './ui.jsx';
+import { Button, Sky, Toasts } from './ui.jsx';
 import Guest from './Guest.jsx';
 import Login from './Login.jsx';
 
@@ -21,10 +21,18 @@ export const useSession = () => useContext(Session);
 export const Loading = () => <div className="loading"><span className="spin" /></div>;
 
 function Private({ role, children }) {
-  const [user, setUser] = useState();
+  const [user, setUser] = useState(), [down, setDown] = useState(''), [tries, setTries] = useState(0);
   const nav = useNavigate();
-  useEffect(() => { api('/me').then(setUser, () => setUser(null)); }, []);
-  if (user === undefined) return <Loading />;
+  useEffect(() => {
+    setDown('');
+    api('/me').then(setUser, (e) => (e.status === 401 ? setUser(null) : setDown(e.message))); // no signal is not signed out
+  }, [tries]);
+  useEffect(() => {
+    const out = () => setUser(null);
+    addEventListener('signed-out', out);
+    return () => removeEventListener('signed-out', out);
+  }, []);
+  if (user === undefined) return down ? <main className="notice"><p>{down}</p><Button icon="retry" onClick={() => setTries((n) => n + 1)}>Try again</Button></main> : <Loading />;
   if (!user) return <Login admin={role === 'admin'} onLogin={(u) => { setUser(u); if (role && u.role !== role) nav(home(u), { replace: true }); }} />;
   if (role && user.role !== role) return <Navigate to={home(user)} replace />;
   const signOut = async () => { await api('/logout', { method: 'POST' }).catch(() => {}); nav(user.role === 'admin' ? '/admin' : '/login'); setUser(null); };

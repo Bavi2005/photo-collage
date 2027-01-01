@@ -11,8 +11,8 @@ export default function Admin() {
   useTheme('midnight'); useTitle('Admin · Collage');
   const { signOut } = useSession(), toast = useToast(), nav = useNavigate();
   const [o, setO] = useState(), [sheet, setSheet] = useState(null), [creds, setCreds] = useState(null), [find, setFind] = useState('');
-  const load = useCallback(() => api('/admin/overview').then(setO, (e) => toast(e.message, true)), [toast]);
-  useEffect(() => { load(); const t = setInterval(() => { if (!document.hidden) load(); }, 15e3); return () => clearInterval(t); }, [load]);
+  const load = useCallback((quiet) => api('/admin/overview').then(setO, (e) => { if (quiet !== true) toast(e.message, true); }), [toast]);
+  useEffect(() => { load(); const t = setInterval(() => { if (!document.hidden) load(true); }, 15e3); return () => clearInterval(t); }, [load]);
   if (!o) return <Loading />;
   const sum = (k) => o.users.reduce((a, u) => a + u[k], 0), used = sum('used_bytes'), promised = sum('quota_bytes');
   const users = o.users.filter((u) => `${u.username} ${u.title}`.toLowerCase().includes(find.toLowerCase()));

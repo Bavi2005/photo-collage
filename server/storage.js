@@ -38,6 +38,8 @@ const EXT = { jpeg: 'jpg', png: 'png', webp: 'webp' };
 export const fileOf = (p, size) =>
   path.join(dirOf(p.event_id), size === 'orig' ? `${p.key}.${p.ext}` : `${p.key}.${size}.webp`);
 
+const STALL = Number(process.env.UPLOAD_STALL_MS || 45e3);
+
 let active = 0;
 /** Stream an upload to disk, validate it by decoding, and write the resized copies. */
 export async function receive(stream, eventId, maxBytes) {
@@ -55,13 +57,24 @@ export async function receive(stream, eventId, maxBytes) {
         cb(bytes > maxBytes ? new UserError(413, 'That photo is too large.') : null, chunk);
       },
     });
-    await pipeline(stream, limit, fs.createWriteStream(tmp));
+    // A phone that walked out of range must not hold a place in the queue.
+    const gone = new AbortController();
+    let timer;
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => gone.abort(), STALL); };
+    alive(); limit.on('data', alive);
+    try {
+      await pipeline(stream, limit, fs.createWriteStream(tmp, { flush: true }), { signal: gone.signal });
+    } catch (e) {
+      throw gone.signal.aborted ? new UserError(408, 'The upload stopped. Please try again.') : e;
+    } finally { clearTimeout(timer); }
 
     const out = await serial(async () => {
       const img = sharp(tmp, { limitInputPixels: 120e6 });
       const m = await img.metadata().catch(() => ({}));
       const ext = EXT[m.format];
       if (!ext) throw new UserError(415, 'That file isn’t a photo we can read. Try JPEG or PNG.');
+      // Only ordinary JPEGs are decoded in strips. Anything else is held in memory whole, and there is little of it.
+      if (m.width * m.height > (ext === 'jpg' && !m.isProgressive ? 120e6 : 50e6)) throw new UserError(415, 'That picture has too many pixels. Try a smaller copy.');
       const turned = (m.orientation ?? 1) >= 5;
       const photo = {
         event_id: eventId, key, ext,

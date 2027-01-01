@@ -23,15 +23,14 @@ export function randomCode(n) {
 const DUMMY = await hashPassword('x');
 const fails = new Map();
 const WINDOW = 15 * 60e3;
-const tooMany = (k, max) => {
-  const f = fails.get(k);
-  return f && f.until > Date.now() && f.n >= max;
+// Counted before the password is checked, so guesses sent at the same moment cannot slip past.
+const attempt = (k, max) => {
+  let f = fails.get(k);
+  if (!f || f.until <= Date.now()) fails.set(k, f = { n: 0, until: Date.now() + WINDOW });
+  return ++f.n <= max;
 };
-const fail = (k) => {
-  const f = fails.get(k);
-  if (f && f.until > Date.now()) f.n++;
-  else fails.set(k, { n: 1, until: Date.now() + WINDOW });
-};
+const forgive = (k) => { const f = fails.get(k); if (f && --f.n <= 0) fails.delete(k); };
+const TOO_MANY = { error: 'Too many attempts. Try again in 15 minutes.' };
 setInterval(() => {
   for (const [k, f] of fails) if (f.until < Date.now()) fails.delete(k);
   q('DELETE FROM sessions WHERE expires_at < now()').catch(() => {});
@@ -41,20 +40,16 @@ const cookieOf = (req) => /(?:^|;\s*)pc_session=([\w-]+)/.exec(req.headers.cooki
 const publicUser = (u) => ({ id: u.id, username: u.username, role: u.role, eventId: u.event_id ?? null });
 
 export async function login(req, res) {
-  const username = String(req.body?.username ?? '').trim().toLowerCase();
+  const username = String(req.body?.username ?? '').replace(/\0/g, '').trim().toLowerCase().slice(0, 64);
   const password = String(req.body?.password ?? '');
   const ipKey = `ip:${req.ip}`, userKey = `u:${req.ip}:${username}`;
-  if (tooMany(ipKey, 60) || tooMany(userKey, 8))
-    return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  if (!attempt(ipKey, 60) || !attempt(userKey, 8)) return res.status(429).json(TOO_MANY);
   const u = await one(
     'SELECT u.*, e.id event_id FROM users u LEFT JOIN events e ON e.user_id = u.id WHERE username = $1', [username]);
   const ok = await checkPassword(password, u?.password_hash ?? DUMMY);
-  if (!u || !ok) {
-    fail(ipKey); fail(userKey);
-    return res.status(401).json({ error: 'That username and password don’t match.' });
-  }
+  if (!u || !ok) return res.status(401).json({ error: 'That username and password don’t match.' });
   if (!u.active) return res.status(403).json({ error: 'This login is paused. Please contact your organiser.' });
-  fails.delete(userKey);
+  fails.delete(userKey); forgive(ipKey);
   const token = crypto.randomBytes(32).toString('base64url');
   await q(`INSERT INTO sessions VALUES ($1, $2, now() + make_interval(days => $3))`, [sha(token), u.id, DAYS]);
   await q('UPDATE users SET last_login_at = now() WHERE id = $1', [u.id]);
@@ -89,8 +84,11 @@ export const me = (req, res) => res.json(publicUser(req.user));
 export async function changePassword(req, res) {
   const { current, next } = req.body ?? {};
   if (String(next ?? '').length < 8) return res.status(400).json({ error: 'Use at least 8 characters.' });
+  const key = `pw:${req.user.id}`;
+  if (!attempt(key, 8)) return res.status(429).json(TOO_MANY);
   if (!(await checkPassword(String(current ?? ''), req.user.password_hash)))
     return res.status(400).json({ error: 'Your current password is not right.' });
+  fails.delete(key);
   await q('UPDATE users SET password_hash = $1 WHERE id = $2', [await hashPassword(String(next)), req.user.id]);
   await q('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [req.user.id, req.sessionHash]);
   res.json({ ok: true });

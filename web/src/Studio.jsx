@@ -13,10 +13,11 @@ export default function Studio({ id }) {
   const [event, setEvent] = useState(), [error, setError] = useState(''), [tab, setTab] = useState('photos');
   useTheme(event?.theme);
   useTitle(event?.title);
-  const load = useCallback(() => api(`/events/${id}`).then(setEvent, (e) => setError(e.message)), [id]);
+  const load = useCallback(() => api(`/events/${id}`).then((e) => { setEvent(e); setError(''); }, (e) => setError(e.message)), [id]);
   useEffect(() => { load(); }, [load]);
   const update = async (body) => setEvent(await api(`/events/${id}`, { method: 'PATCH', body }));
-  if (error) return <main className="notice"><h1><em>Hmm.</em></h1><p>{error}</p></main>;
+  // Once it is on screen, a dropped connection must not take it away: the next refresh catches up.
+  if (error && !event) return <main className="notice"><h1><em>Hmm.</em></h1><p>{error}</p><Button onClick={load} icon="retry">Try again</Button></main>;
   if (!event) return <Loading />;
   const tabs = [['photos', 'Photos', 'photos'], ['qr', 'QR code', 'qr'], ['collage', 'Collage', 'collage'], ['settings', admin ? 'Controls' : 'Settings', 'sliders']];
   return (
@@ -46,8 +47,8 @@ function Photos({ event, reload, toQr }) {
   const [open, setOpen] = useState(null), [picked, setPicked] = useState(null), [deleting, setDeleting] = useState(null);
   const toast = useToast(), base = `/events/${event.id}/photos`, live = useRef(filter);
   live.current = filter;
-  const load = useCallback(async (before) => {
-    const list = await api(`${base}?filter=${filter}${before ? `&before=${before}` : ''}`).catch((e) => { toast(e.message, true); });
+  const load = useCallback(async (before, quiet) => {
+    const list = await api(`${base}?filter=${filter}${before ? `&before=${before}` : ''}`).catch((e) => { if (!quiet) toast(e.message, true); });
     if (!list || live.current !== filter) return;
     setPhotos((prev) => {
       if (before) { setMore(list.length === 60); return [...prev, ...list]; }
@@ -57,7 +58,7 @@ function Photos({ event, reload, toQr }) {
   }, [base, filter, toast]);
   useEffect(() => {
     setPhotos(null); setPicked(null); load();
-    const t = setInterval(() => { if (!document.hidden) { load(); reload(); } }, 10e3);
+    const t = setInterval(() => { if (!document.hidden) { load(undefined, true); reload(); } }, 10e3);
     return () => clearInterval(t);
   }, [load, reload]);
 

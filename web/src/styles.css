@@ -86,7 +86,7 @@ dialog { color: inherit; border: 0; }
 .toast { padding: .75rem 1.2rem; border-radius: 24px; font-weight: 500; font-size: .9375rem; background: color-mix(in oklab, var(--bg) 82%, transparent); } .toast.bad { color: var(--bad); }
 
 /* ---------- photos ---------- */
-.mosaic { display: flex; gap: clamp(6px, .8vw, 12px); }
+.mosaic { margin-inline: auto; display: flex; gap: clamp(6px, .8vw, 12px); }
 .mosaic > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: clamp(6px, .8vw, 12px); }
 .tile { position: relative; display: block; width: 100%; padding: 0; border-radius: clamp(14px, 1.6vw, 22px); overflow: hidden; background: rgb(var(--glass) / var(--g2)); animation: develop .9s var(--ease) backwards; animation-delay: calc(var(--i) * 28ms); transition: transform .4s var(--ease); }
 .tile img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .8s var(--ease), opacity .3s; }

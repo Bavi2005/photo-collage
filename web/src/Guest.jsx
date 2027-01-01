@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router';
 import { AnimatePresence, motion } from 'motion/react';
-import { api, day, guestId, plural, storage, upload } from './api.js';
+import { api, day, guestId, plural, storage, upload, uuid } from './api.js';
 import { Button, Confirm, Icon, Lightbox, Mosaic, useTheme, useTitle, useToast } from './ui.jsx';
 
 export default function Guest() {
@@ -47,7 +47,7 @@ export default function Guest() {
     while (running.current < 2 && waiting.current.length) {
       const job = waiting.current.shift();
       running.current++;
-      upload(code, job.file, nameRef.current.trim(), (f) => patch(job.id, { f })).then((p) => {
+      upload(code, job.file, nameRef.current.trim(), (f) => patch(job.id, { f }), job.id).then((p) => {
         setPhotos((l) => (l.some((x) => x.id === p.id) ? l : [p, ...l]));
         setQueue((q) => q.filter((j) => j.id !== job.id));
         setTimeout(() => URL.revokeObjectURL(job.url), 2000);
@@ -61,7 +61,7 @@ export default function Guest() {
     e.target.value = '';
     const big = files.filter((f) => f.size > event.maxFileMb * 2 ** 20);
     if (big.length) { toast(`${plural(big.length, 'photo')} over ${event.maxFileMb} MB skipped.`, true); files = files.filter((f) => !big.includes(f)); }
-    const jobs = files.map((file) => ({ id: Math.random(), file, url: URL.createObjectURL(file), f: 0 }));
+    const jobs = files.map((file) => ({ id: uuid(), file, url: URL.createObjectURL(file), f: 0 }));
     setQueue((q) => [...q, ...jobs]);
     waiting.current.push(...jobs);
     pump();

@@ -70,6 +70,8 @@ export const migrate = () => pool.query(`
   );
   CREATE INDEX IF NOT EXISTS photos_event ON photos (event_id, id DESC);
   CREATE INDEX IF NOT EXISTS photos_guest ON photos (event_id, guest_hash);
+  ALTER TABLE photos ADD COLUMN IF NOT EXISTS upload_id uuid;
+  CREATE UNIQUE INDEX IF NOT EXISTS photos_upload ON photos (event_id, guest_hash, upload_id);
   CREATE TABLE IF NOT EXISTS settings (key text PRIMARY KEY, value text NOT NULL);
   CREATE TABLE IF NOT EXISTS audit (
     id bigserial PRIMARY KEY,

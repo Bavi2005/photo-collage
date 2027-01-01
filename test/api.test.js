@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import pg from 'pg';
@@ -11,7 +12,7 @@ import sharp from 'sharp';
 
 if (!/_test$/.test(new URL(process.env.DATABASE_URL ?? 'x://x/').pathname)) throw new Error('DATABASE_URL must point at a *_test database');
 const PORT = 3799, URL_ = `http://127.0.0.1:${PORT}`, GB = 2 ** 30;
-let proc, dir, admin, db, jpeg;
+let proc, dir, admin, db, jpeg, errors = '';
 
 const call = async (p, { method = 'GET', body, cookie, headers = {}, raw } = {}) => {
   const r = await fetch(URL_ + p, {
@@ -43,7 +44,8 @@ before(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-'));
   jpeg = await sharp({ create: { width: 900, height: 600, channels: 3, background: '#c86' } })
     .withExif({ IFD0: { Make: 'SecretCam' }, IFD3: { GPSLatitudeRef: 'N', GPSLatitude: '3/1 8/1 0/1' } }).jpeg().toBuffer();
-  proc = spawn(process.execPath, ['server/index.js'], { stdio: 'inherit', env: { ...process.env, PORT, HOST: '127.0.0.1', DATA_DIR: dir, ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'test-admin-pw' } });
+  proc = spawn(process.execPath, ['server/index.js'], { stdio: ['ignore', 'inherit', 'pipe'], env: { ...process.env, PORT, HOST: '127.0.0.1', DATA_DIR: dir, UPLOAD_STALL_MS: 1500, ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'test-admin-pw' } });
+  proc.stderr.on('data', (d) => { errors += d; });
   for (let i = 0; i < 80; i++) { if ((await fetch(`${URL_}/api/health`).catch(() => null))?.ok) break; await new Promise((r) => setTimeout(r, 150)); }
   admin = (await login('admin', 'test-admin-pw')).cookie;
   assert.ok(admin);
@@ -161,4 +163,96 @@ test('/pg links, cross-site block and login throttling', async () => {
   let last;
   for (let i = 0; i < 9; i++) last = await login('nobody', 'wrong');
   assert.equal(last.status, 429);
+});
+
+test('parallel password guesses cannot slip past the limit', async () => {
+  await couple('target');
+  const rs = await Promise.all(Array.from({ length: 30 }, (_, i) => login('target', `guess-${i}`)));
+  assert.ok(rs.filter((r) => r.status === 401).length <= 8, `${rs.filter((r) => r.status === 401).length} guesses were checked`);
+});
+
+test('strange input gets a 4xx, never a 500', async () => {
+  const c = await couple('strange'), g = { 'x-guest': crypto.randomUUID() }, code = c.event.code, ev = `/api/events/${c.eventId}`;
+  errors = '';
+  const tries = [
+    ['GET', `/api/g/${code}/photos?before=1.5`, , g], ['GET', `/api/g/${code}/photos?before=-1`, , g], ['GET', `/api/g/${code}/photos?before=1e400`, , g], ['GET', '/api/g/%00', , g], ['GET', '/api/g/%F0%28', , g],
+    ['GET', `${ev}/photos?limit=-5`], ['GET', `${ev}/photos?limit=1.5`], ['GET', `${ev}/photos?before=9e99`], ['GET', `${ev}/photos?filter[]=x`], ['GET', `${ev}/photos?filter=constructor`],
+    ['PATCH', ev, { title: 'a\u0000b' }], ['PATCH', ev, { event_date: '2027-02-30' }], ['PATCH', ev, { event_date: '0000-01-01' }], ['PATCH', ev, { event_date: 5 }], ['PATCH', ev, { __proto__x: 1 }], ['PATCH', ev, { title: null }],
+    ['POST', `${ev}/photos/delete`, { ids: [1e15] }], ['POST', `${ev}/photos/delete`, { ids: 'all' }], ['PATCH', `${ev}/photos`, { ids: [1], hidden: 'yes' }],
+    ['DELETE', `/api/g/${code}/photos/abc`, , g], ['POST', '/api/me/password', { current: ['x'], next: { length: 99 } }], ['GET', '/img/not-a-key/view'], ['GET', '/api/events/99999999999'],
+  ];
+  for (const [method, url, body, headers] of tries) {
+    const r = await call(url, { method, body, headers, cookie: c.cookie });
+    assert.ok(r.status < 500, `${method} ${url} ${JSON.stringify(body)} gave ${r.status}`);
+  }
+  const r = await call(`/api/g/${code}/photos`, { method: 'POST', raw: jpeg, headers: { ...g, 'x-guest-name': 'Bad%00Name' } });
+  assert.equal(r.status, 201); assert.equal(r.json.name, 'Bad Name');
+  assert.equal((await call('/api/login', { method: 'POST', body: { username: 'a\u0000', password: 'x' } })).status, 401);
+  assert.equal(errors, '');
+});
+
+test('an upload sent again after a lost reply is stored once', async () => {
+  const c = await couple('retry'), h = { 'x-guest': crypto.randomUUID(), 'x-upload-id': crypto.randomUUID() };
+  const put = (headers = h) => call(`/api/g/${c.event.code}/photos`, { method: 'POST', raw: jpeg, headers });
+  const rs = [await put(), ...(await Promise.all([put(), put(), put()]))];
+  assert.equal(new Set(rs.map((r) => r.json.id)).size, 1);
+  assert.ok(rs.every((r) => r.status === 201));
+  assert.equal((await call(`/api/events/${c.eventId}`, { cookie: c.cookie })).json.photos, 1);
+  assert.equal((await files(c.eventId)).length, 3);
+  assert.notEqual((await put({ ...h, 'x-guest': crypto.randomUUID() })).json.id, rs[0].json.id, 'someone else’s id is not honoured');
+});
+
+test('another website cannot act for a signed-in user, even without sec-fetch headers', async () => {
+  const c = await couple('origin');
+  for (const origin of ['https://evil.example', 'null']) assert.equal((await call(`/api/events/${c.eventId}`, { method: 'PATCH', cookie: c.cookie, headers: { origin }, body: { title: 'Hacked' } })).status, 403);
+  assert.equal((await call(`/api/events/${c.eventId}`, { method: 'PATCH', cookie: c.cookie, headers: { origin: URL_ }, body: { title: 'Mine' } })).status, 200);
+});
+
+test('a tiny file that unpacks into a huge picture is refused', async () => {
+  const c = await couple('bomb');
+  for (const f of ['webp', 'png', 'jpeg']) {
+    const bomb = await sharp({ create: { width: 7300, height: 7300, channels: 3, background: '#fff' } })[f](f === 'jpeg' ? { progressive: true } : f === 'webp' ? { effort: 0, lossless: true } : {}).toBuffer();
+    assert.equal((await send(c.event.code, crypto.randomUUID(), bomb)).status, 415, `${f}, ${bomb.length} bytes`);
+  }
+  // A real 108 MP phone photo (ordinary JPEG) still works.
+  const big = await sharp({ create: { width: 12000, height: 9000, channels: 3, background: '#a63' } }).jpeg().toBuffer();
+  assert.equal((await send(c.event.code, crypto.randomUUID(), big)).status, 201);
+});
+
+test('an upload that stalls is dropped, and leaves nothing behind', async () => {
+  const c = await couple('stall');
+  const s = net.connect(PORT, '127.0.0.1');
+  s.on('error', () => {});
+  s.write(`POST /api/g/${c.event.code}/photos HTTP/1.1\r\nHost: x\r\nX-Guest: ${crypto.randomUUID()}\r\nContent-Length: ${jpeg.length}\r\n\r\n`);
+  s.write(jpeg.subarray(0, 500));
+  const reply = await new Promise((r) => { let b = ''; s.on('data', (d) => { b += d; }); s.on('close', () => r(b)); setTimeout(() => r(b), 4000); });
+  s.destroy();
+  assert.ok(reply === '' || /^HTTP\/1.1 408/.test(reply), reply.slice(0, 80));
+  assert.equal((await fs.readdir(path.join(dir, 'tmp'))).length, 0);
+  assert.equal((await send(c.event.code, crypto.randomUUID())).status, 201);
+});
+
+test('guessing the current password from a stolen session is limited', async () => {
+  const c = await couple('stolen');
+  const rs = await Promise.all(Array.from({ length: 20 }, (_, i) => call('/api/me/password', { method: 'POST', cookie: c.cookie, body: { current: `no-${i}`, next: 'longenough' } })));
+  assert.equal(rs.filter((r) => r.status === 400).length, 8);
+});
+
+test('random mixed traffic keeps the storage counter equal to what is on disk', async () => {
+  const c = await couple('mixed', 300_000), code = c.event.code, guests = Array.from({ length: 5 }, () => crypto.randomUUID());
+  const sizes = await Promise.all([200, 700, 1500].map((w) => sharp({ create: { width: w, height: 300, channels: 3, noise: { type: 'gaussian', mean: 120, sigma: 20 } } }).jpeg().toBuffer()));
+  const any = (l) => l[crypto.randomInt(l.length)];
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (let i = 0; i < 15; i++) {
+      const g = any(guests), list = (await call(`/api/events/${c.eventId}/photos`, { cookie: c.cookie })).json;
+      const r = Math.random() < 0.6 || !list.length ? await send(code, g, any(sizes))
+        : Math.random() < 0.5 ? await call(`/api/g/${code}/photos/${any(list).id}`, { method: 'DELETE', headers: { 'x-guest': g } })
+          : await call(`/api/events/${c.eventId}/photos/delete`, { method: 'POST', cookie: c.cookie, body: { ids: [any(list).id, any(list).id] } });
+      assert.ok([200, 201, 507].includes(r.status), String(r.status));
+    }
+  }));
+  const names = await files(c.eventId), e = (await call(`/api/events/${c.eventId}`, { cookie: c.cookie })).json;
+  let onDisk = 0;
+  for (const n of names) onDisk += (await fs.stat(path.join(dir, 'events', String(c.eventId), n))).size;
+  assert.equal(names.length, e.photos * 3); assert.equal(e.used_bytes, onDisk); assert.ok(onDisk <= 300_000);
 });

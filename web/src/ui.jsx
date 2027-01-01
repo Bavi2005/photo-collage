@@ -162,13 +162,13 @@ export function Mosaic({ photos, onOpen, selected, onSelect, min = 170 }) {
     o.observe(ref.current);
     return () => o.disconnect();
   }, [min]);
-  const columns = Array.from({ length: cols }, () => ({ h: 0, items: [] }));
+  const few = Math.min(cols, Math.max(2, photos.length)), columns = Array.from({ length: few }, () => ({ h: 0, items: [] }));
   photos.forEach((p, i) => {
     const c = columns.reduce((a, b) => (b.h < a.h - 0.01 ? b : a));
     c.items.push([p, i]); c.h += p.h / p.w;
   });
   return (
-    <div className="mosaic" ref={ref}>
+    <div ref={ref}><div className="mosaic" style={few < cols ? { maxWidth: few * min * 1.7 } : undefined}>
       {columns.map((c, k) => (
         <div key={k}>{c.items.map(([p, i]) => (
           <button key={p.id} type="button" className={`tile ${p.hidden ? 'is-hidden' : ''}`} style={{ aspectRatio: `${p.w} / ${p.h}`, '--i': Math.min(i, 24) }}
@@ -181,7 +181,7 @@ export function Mosaic({ photos, onOpen, selected, onSelect, min = 170 }) {
           </button>
         ))}</div>
       ))}
-    </div>
+    </div></div>
   );
 }
 

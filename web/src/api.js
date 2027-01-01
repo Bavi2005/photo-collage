@@ -10,12 +10,13 @@ export async function api(path, { method = 'GET', body, headers } = {}) {
     throw Object.assign(new Error('No connection. Check your internet and try again.'), { status: 0 });
   }
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !/^\/(login|me)$/.test(path)) dispatchEvent(new Event('signed-out'));
   if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Please try again.'), { status: res.status });
   return data;
 }
 
 // randomUUID and the clipboard API only exist on https, and this also has to work on plain http.
-function uuid() {
+export function uuid() {
   const b = crypto.getRandomValues(new Uint8Array(16));
   b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
   const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -51,7 +52,7 @@ async function toJpeg(file) {
     return (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92))) || file;
   } catch { return file; }
 }
-export async function upload(code, file, name, onProgress) {
+export async function upload(code, file, name, onProgress, id) {
   const body = await toJpeg(file);
   for (let attempt = 0; ; attempt++) {
     try {
@@ -61,14 +62,20 @@ export async function upload(code, file, name, onProgress) {
         x.setRequestHeader('Content-Type', 'application/octet-stream');
         x.setRequestHeader('X-Guest', guestId());
         x.setRequestHeader('X-Guest-Name', encodeURIComponent(name));
-        x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+        x.setRequestHeader('X-Upload-Id', id); // the same for every retry, so a photo is never stored twice
+        let timer;
+        const wait = (s) => { clearTimeout(timer); timer = setTimeout(() => x.abort(), s * 1000); };
+        wait(45);
+        x.upload.onprogress = (e) => { wait(45); if (e.lengthComputable) onProgress(e.loaded / e.total); };
+        x.upload.onload = () => wait(240); // sent; the server may have a queue of photos to get through
+        x.onloadend = () => clearTimeout(timer);
         x.onload = () => {
           let d = {};
           try { d = JSON.parse(x.responseText); } catch { /* proxy error page */ }
           if (x.status === 201) resolve(d);
-          else reject(Object.assign(new Error(d.error || 'Upload failed.'), { retry: x.status === 503 || x.status === 502 }));
+          else reject(Object.assign(new Error(d.error || 'Upload failed.'), { retry: [408, 502, 503, 504].includes(x.status) }));
         };
-        x.onerror = () => reject(Object.assign(new Error('Connection dropped. Tap to retry.'), { retry: true }));
+        x.onerror = x.onabort = () => reject(Object.assign(new Error('Connection dropped. Tap to retry.'), { retry: true }));
         x.send(body);
       });
     } catch (e) {

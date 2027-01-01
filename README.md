@@ -20,7 +20,7 @@ npm install && npm --prefix web install && npm --prefix web run build
 node --env-file=.env server/index.js
 ```
 
-Tests: `DATABASE_URL=postgresql://.../something_test npm test` (wipes that database).
+Tests: `DATABASE_URL=postgresql://.../something_test npm test` (wipes that database). In `web/`, `npm run build && npm run test:browser` drives the real pages (also needs a throwaway database).
 
 ## Deploy
 

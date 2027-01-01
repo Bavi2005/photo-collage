@@ -19,6 +19,21 @@ services:
       driver: json-file
       options: { max-size: 5m, max-file: "3" }
 
+  ticketing:
+    image: ghcr.io/bavi2005/ticketing-system:latest
+    container_name: ticketing
+    restart: unless-stopped
+    network_mode: host
+    env_file: ticketing.env
+    environment:
+      PORT: "3800"
+      CLIENT_URL: http://YOUR-SERVER:8080
+      NODE_OPTIONS: --max-old-space-size=160
+    volumes:
+      - ticket_uploads:/app/backend/uploads
+    mem_limit: 320m
+    logging: *logs
+
   gateway:
     image: caddy:2-alpine
     container_name: gateway
@@ -46,5 +61,6 @@ services:
 
 volumes:
   photos:
+  ticket_uploads:
   caddy:
   portainer:

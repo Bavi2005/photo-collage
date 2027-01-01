@@ -19,11 +19,15 @@ app.use((req, res, next) => {
   res.set({
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'same-origin',
+    'Permissions-Policy': 'geolocation=(), microphone=(), payment=()',
     'Content-Security-Policy':
       "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   });
   const site = req.get('sec-fetch-site');
-  if (!['GET', 'HEAD'].includes(req.method) && site && site !== 'same-origin')
+  const from = req.get('origin');
+  // Older browsers send no sec-fetch-site, so the origin is checked as well.
+  const foreign = (site && site !== 'same-origin') || (from && from.replace(/^https?:\/\//, '') !== req.get('host'));
+  if (!['GET', 'HEAD'].includes(req.method) && foreign)
     return res.status(403).json({ error: 'Cross-site request blocked.' });
   next();
 });
@@ -33,13 +37,15 @@ api.use(express.json({ limit: '100kb' }));
 api.use((_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
 const audit = (req, action) => q('INSERT INTO audit (actor, action) VALUES ($1, $2)', [req.user.username, action]);
+const clean = (v) => v.replace(/[\0-\x08\x0b-\x1f\x7f]/g, ' ').trim(); // Postgres refuses \0
 const text = (v, max, label) => {
   if (typeof v !== 'string' || v.length > max) throw new UserError(400, `${label} is too long or missing.`);
-  return v.trim();
+  return clean(v);
 };
 const date = (v, label) => {
   if (v === null || v === '') return null;
-  if (!/^\d{4}-\d\d-\d\d$/.test(v) || Number.isNaN(Date.parse(v))) throw new UserError(400, `${label} is not a valid date.`);
+  const d = new Date(/^(19|20|21)\d\d-\d\d-\d\d$/.test(v) ? v : NaN); // 30 February rolls over, so compare it back
+  if (Number.isNaN(+d) || d.toISOString().slice(0, 10) !== v) throw new UserError(400, `${label} is not a valid date.`);
   return v;
 };
 const number = (v, min, max, label) => {
@@ -48,6 +54,9 @@ const number = (v, min, max, label) => {
 };
 const bool = (v) => { if (typeof v !== 'boolean') throw new UserError(400, 'Expected true or false.'); return v; };
 const intId = (v) => { const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 2 ** 31 - 1) throw new UserError(404, 'Not found.'); return n; };
+
+const upTo = (v, max) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : undefined; };
+const cursor = (v) => upTo(v, Number.MAX_SAFE_INTEGER) ?? Number.MAX_SAFE_INTEGER;
 
 async function settings() {
   const s = Object.fromEntries((await q('SELECT key, value FROM settings')).map((r) => [r.key, r.value]));
@@ -65,7 +74,7 @@ api.post('/me/password', auth.requireUser, auth.changePassword);
 const EVENT_OPEN = `(e.uploads_open AND (e.closes_on IS NULL OR e.closes_on >= (now() AT TIME ZONE '${TZ}')::date))`;
 async function guestEvent(req) {
   const e = await one(`SELECT e.*, ${EVENT_OPEN} AS open FROM events e JOIN users u ON u.id = e.user_id
-    WHERE e.code = $1 AND u.active`, [String(req.params.code)]);
+    WHERE e.code = $1 AND u.active`, [String(req.params.code).replace(/\0/g, '')]);
   if (!e) throw new UserError(404, 'This collage link isn’t active.');
   return e;
 }
@@ -86,37 +95,45 @@ api.get('/g/:code', async (req, res) => {
 });
 api.get('/g/:code/photos', async (req, res) => {
   const e = await guestEvent(req), me = guestHash(req);
-  const before = Number(req.query.before) || Number.MAX_SAFE_INTEGER;
+  const before = cursor(req.query.before);
   const rows = await q(`SELECT * FROM photos WHERE event_id = $1 AND id < $2 AND (guest_hash = $3 OR ($4 AND NOT hidden))
     ORDER BY id DESC LIMIT 60`, [e.id, before, me, e.gallery_open]);
   res.json(rows.map((p) => guestPhoto(p, me)));
 });
 api.post('/g/:code/photos', async (req, res) => {
   const e = await guestEvent(req), me = guestHash(req);
+  // The same id comes back when a phone never heard the answer, so the photo is not stored twice.
+  const id = UUID.test(req.get('x-upload-id') ?? '') ? req.get('x-upload-id') : null;
+  const earlier = async (run) => id && (await run('SELECT * FROM photos WHERE event_id = $1 AND guest_hash = $2 AND upload_id = $3', [e.id, me, id]))[0];
+  const had = await earlier(q);
+  if (had) { req.resume(); return res.status(201).json(guestPhoto(had, me)); }
   if (!e.open) throw new UserError(403, 'Uploads are closed for this collage.');
   const max = (await settings()).max_file_mb * MB;
   const size = Number(req.get('content-length')) || 0;
   if (size > max) throw new UserError(413, `Photos can be up to ${max / MB} MB.`);
   if (e.used_bytes + size > e.quota_bytes) throw new UserError(507, 'This collage is full. Thank you for all the photos!');
   let name = '';
-  try { name = decodeURIComponent(req.get('x-guest-name') ?? '').trim().slice(0, 60); } catch { /* unreadable name */ }
+  try { name = clean(decodeURIComponent(req.get('x-guest-name') ?? '').slice(0, 60)); } catch { /* unreadable name */ }
   const f = await store.receive(req, e.id, max);
   try {
     const saved = await tx(async (t) => {
       // The row lock taken here makes the quota and per-guest limits exact under parallel uploads.
       const [ok] = await t(`UPDATE events SET used_bytes = used_bytes + $2
         WHERE id = $1 AND used_bytes + $2 <= quota_bytes RETURNING max_per_guest`, [e.id, f.bytes]);
+      const twin = await earlier(t);
+      if (twin) throw Object.assign(new Error('already stored'), { twin });
       if (!ok) throw new UserError(507, 'This collage is full. Thank you for all the photos!');
       if (ok.max_per_guest) {
         const [{ n }] = await t('SELECT count(*) n FROM photos WHERE event_id = $1 AND guest_hash = $2', [e.id, me]);
         if (n >= ok.max_per_guest) throw new UserError(403, `That’s your ${ok.max_per_guest} photos. Thank you!`);
       }
-      return (await t(`INSERT INTO photos (event_id, key, guest_hash, guest_name, ext, width, height, bytes)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, [e.id, f.key, me, name, f.ext, f.width, f.height, f.bytes]))[0];
+      return (await t(`INSERT INTO photos (event_id, key, guest_hash, guest_name, ext, width, height, bytes, upload_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, [e.id, f.key, me, name, f.ext, f.width, f.height, f.bytes, id]))[0];
     });
     res.status(201).json(guestPhoto(saved, me));
   } catch (err) {
     await store.removeFiles([f]);
+    if (err.twin) return res.status(201).json(guestPhoto(err.twin, me));
     throw err;
   }
 });
@@ -184,8 +201,8 @@ own.patch('/', async (req, res) => {
 });
 const FILTERS = { all: 'true', favourites: 'favourite', hidden: 'hidden' };
 own.get('/photos', async (req, res) => {
-  const before = Number(req.query.before) || Number.MAX_SAFE_INTEGER;
-  const limit = Math.min(Number(req.query.limit) || 60, 300);
+  const before = cursor(req.query.before);
+  const limit = upTo(req.query.limit, 300) ?? 60;
   const filter = Object.hasOwn(FILTERS, req.query.filter ?? '') ? FILTERS[req.query.filter] : 'true';
   res.json((await q(`SELECT * FROM photos WHERE event_id = $1 AND id < $2 AND ${filter} ORDER BY id DESC LIMIT $3`,
     [req.event.id, before, limit])).map((p) => ({

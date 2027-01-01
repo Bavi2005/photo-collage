@@ -14,6 +14,10 @@
 	handle /docgen* {
 		reverse_proxy 127.0.0.1:4000
 	}
+	redir /ticketing /ticketing/ 308
+	handle_path /ticketing/* {
+		reverse_proxy 127.0.0.1:3800
+	}
 	handle {
 		reverse_proxy 127.0.0.1:3700
 	}
